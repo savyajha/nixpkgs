@@ -2472,6 +2472,24 @@ let
       '';
     };
 
+    overrideStrategy = mkOption {
+      default = "asDropinIfExists";
+      type = types.enum [
+        "asDropinIfExists"
+        "asDropin"
+      ];
+      description = ''
+        Defines how unit configuration is provided for systemd:
+
+        `asDropinIfExists` creates a unit file when no unit file is provided by systemd or
+        {option}`systemd.network.packages` otherwise it creates a drop-in file named `overrides.conf`.
+
+        `asDropin` creates a drop-in file named `overrides.conf`.
+
+        See also {manpage}`systemd.link(5)`, {manpage}`systemd.netdev(5)` and {manpage}`systemd.network(5)`.
+      '';
+    };
+
     matchConfig = mkOption {
       default = { };
       example = {
@@ -4018,15 +4036,6 @@ let
     '';
   };
 
-  mkUnitFiles =
-    prefix: cfg:
-    listToAttrs (
-      map (name: {
-        name = "${prefix}systemd/network/${name}";
-        value.source = "${cfg.units.${name}.unit}/${name}";
-      }) (attrNames cfg.units)
-    );
-
   commonOptions = visible: {
 
     enable = mkOption {
@@ -4073,6 +4082,13 @@ let
           networkdConfig
         ];
       description = "Definition of global systemd network config.";
+    };
+
+    packages = mkOption {
+      default = [ ];
+      type = types.listOf types.package;
+      example = literalExpression "[ pkgs.iwd ]";
+      description = "Packages providing systemd network units.";
     };
 
     units = mkOption {
@@ -4158,7 +4174,7 @@ let
     let
       cfg = config.systemd.network;
       mkUnit = f: def: {
-        inherit (def) enable;
+        inherit (def) enable overrideStrategy;
         text = f def;
       };
     in
@@ -4208,12 +4224,25 @@ let
   stage2Config =
     let
       cfg = config.systemd.network;
-      unitFiles = mkUnitFiles "" cfg;
+      reloadableUnits = filterAttrs (n: _: hasSuffix ".network" n || hasSuffix ".netdev" n) cfg.units;
+      nonReloadableUnits = filterAttrs (n: _: !(reloadableUnits ? ${n})) cfg.units;
+      unitSources = units: mapAttrsToList (n: v: "${v.unit}/${n}") units;
+      networkUnits = generateUnits {
+        type = "network";
+        inherit (cfg) units;
+        packages = [ config.systemd.package ] ++ cfg.packages;
+        upstreamUnits = [ ];
+        upstreamWants = [ ];
+        package = config.systemd.package;
+      };
     in
     mkMerge [
       (commonConfig config)
 
-      { environment.etc = unitFiles; }
+      {
+        # The glob keeps /etc/systemd/network a writable directory.
+        environment.etc."systemd/network".source = "${networkUnits}/*";
+      }
 
       (mkIf config.systemd.network.enable {
 
@@ -4234,24 +4263,19 @@ let
 
         environment.etc."systemd/networkd.conf" = renderConfig cfg.config;
 
-        systemd.services.systemd-networkd =
-          let
-            isReloadableUnitFileName =
-              unitFileName: strings.hasSuffix ".network" unitFileName || strings.hasSuffix ".netdev" unitFileName;
-            reloadableUnitFiles = attrsets.filterAttrs (k: v: isReloadableUnitFileName k) unitFiles;
-            nonReloadableUnitFiles = attrsets.filterAttrs (k: v: !isReloadableUnitFileName k) unitFiles;
-            unitFileSources = unitFiles: map (x: x.source) (attrValues unitFiles);
-          in
-          {
-            wantedBy = [ "multi-user.target" ];
-            reloadTriggers = unitFileSources reloadableUnitFiles;
-            restartTriggers = unitFileSources nonReloadableUnitFiles ++ [
+        systemd.services.systemd-networkd = {
+          wantedBy = [ "multi-user.target" ];
+          reloadTriggers = unitSources reloadableUnits;
+          restartTriggers =
+            unitSources nonReloadableUnits
+            ++ cfg.packages
+            ++ [
               config.environment.etc."systemd/networkd.conf".source
             ];
-            aliases = [ "dbus-org.freedesktop.network1.service" ];
-            notSocketActivated = true;
-            stopIfChanged = false;
-          };
+          aliases = [ "dbus-org.freedesktop.network1.service" ];
+          notSocketActivated = true;
+          stopIfChanged = false;
+        };
 
         networking.iproute2 = mkIf (cfg.config.addRouteTablesToIPRoute2 && cfg.config.routeTables != { }) {
           enable = mkDefault true;
@@ -4291,15 +4315,19 @@ let
 
       {
         systemd.network.enable = mkDefault config.boot.initrd.network.enable;
-        systemd.contents = mkUnitFiles "/etc/" cfg;
+        systemd.contents."/etc/systemd/network".source = generateUnits {
+          type = "network";
+          inherit (cfg) units;
+          packages = [ config.boot.initrd.systemd.package ] ++ cfg.packages;
+          upstreamUnits = [ ];
+          upstreamWants = [ ];
+          package = config.boot.initrd.systemd.package;
+        };
 
         # Networkd link files are used early by udev to set up interfaces early.
         # This must be done in stage 1 to avoid race conditions between udev and
         # network daemons.
         systemd.network.units = lib.filterAttrs (n: _: hasSuffix ".link" n) config.systemd.network.units;
-        systemd.storePaths = [
-          "${config.boot.initrd.systemd.package}/lib/systemd/network/99-default.link"
-        ];
       }
 
       (mkIf cfg.enable {

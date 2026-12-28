@@ -391,6 +391,7 @@ rec {
           initrd = "system";
           user = "user";
           nspawn = "nspawn";
+          network = "network";
         }
         .${type};
     in
