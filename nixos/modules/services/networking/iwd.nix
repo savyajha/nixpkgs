@@ -78,10 +78,7 @@ in
 
     systemd.packages = [ cfg.package ];
 
-    systemd.network.links."80-iwd" = {
-      matchConfig.Type = "wlan";
-      linkConfig.NamePolicy = "keep kernel";
-    };
+    systemd.network.packages = [ cfg.package ];
 
     boot.kernelModules = [ "pkcs8_key_parser" ];
 
